@@ -6,28 +6,25 @@
 #include <WiFiClient.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
-#include "time.h"
 
 #include "secrets.h"
 #include "RingBuffer.h"
 #include <OpenTherm.h>
-#include "ATC_MiThermometer.h"
 
 const char* ssid = WIFI_SSID;
 const char* password = WIFI_PASSWORD;
-
-IPAddress metricsServer(192,168,178,209);
-WiFiClient client;
 
 //Master OpenTherm Shield pins configuration
 const int OT_IN_PIN = 21;  //4 for ESP8266 (D2), 21 for ESP32
 const int OT_OUT_PIN = 22; //5 for ESP8266 (D1), 22 for ESP32
 
-// known mac address of mi sensor
-std::vector<std::string> miMacAddresses = { MI_MAC_ADDR };
-ATC_MiThermometer miThermometer(miMacAddresses);
-const int scanTime = 3; // BLE scan time in seconds
-const int ble_poll_frequency = 15; // run a scan every five seconds
+// Room temperature input validation and staleness failsafe
+const float minRoomTemp = -10.0;  // reject room temperature readings outside this range
+const float maxRoomTemp = 40.0;
+const unsigned long roomTempStaleMs = 30UL * 60UL * 1000UL;  // no fresh reading for 30 min -> failsafe (CH off)
+
+// PID runs on a slower cadence than loop(), so the derivative sees real temperature changes
+const unsigned long pidIntervalMs = 30UL * 1000UL;
 
 OpenTherm ot(OT_IN_PIN, OT_OUT_PIN);
 WebServer server(80);
@@ -62,8 +59,8 @@ const char HTTP_HEAD_END[] PROGMEM = "</head><body onload=\"attachEvents(1)\"><d
 const char HTTP_END[] PROGMEM = "</div></body></html>";
 const char HTTP_INFO[] PROGMEM = "<table width=\"100%\">\
 <tr><th>Central Heating</th><td><label class=\"s\"><input type=\"checkbox\" id=\"0\" {s} /><div class=\"sl\"></div></label></td></tr>\
-<tr><th>Direct bluetooth sensor</th><td><label class=\"s\"><input type=\"checkbox\" id=\"1\" {d} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Cooling</th><td><label class=\"s\"><input type=\"checkbox\" id=\"2\" {c} /><div class=\"sl\"></div></label></td></tr>\
+<tr><th>Failsafe (stale room temp)</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {f} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Fault</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {0} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Diagnostic</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {6} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>CH temperature</th><td><div class=\"p\"><div style=\"width:{t}%\">&nbsp;</div><span>{t} &#8451;</span></div></td></tr>\
@@ -78,19 +75,24 @@ OpenThermMessageID requests[] = {
   OpenThermMessageID::Tboiler,
   OpenThermMessageID::RelModLevel,
 };
-const byte requests_count = sizeof(requests) / sizeof(uint8_t);
+const byte requests_count = sizeof(requests) / sizeof(requests[0]);
 
 #define MASTER_STATUS_CH_ENABLED 0x1
-#define DIRECT_BLUETOOTH_ENABLED 0x2
+// 0x2 was "direct bluetooth sensor"; BLE support was removed and the bit is now ignored
 #define MASTER_STATUS_COOLING_ENABLED 0x4
 
-uint8_t CHEnabled = 0, DirectBluetoothEnabled = 0, CoolingEnabled = 0;
+uint8_t CHEnabled = 0, CoolingEnabled = 0;
 
 uint8_t boiler_status = 0;
 float ch_temperature = 0;
 float ch_setpoint = 0;
-float room_temperature = 18;
 float room_setpoint = 18;
+
+// Room temperature is pushed over HTTP (POST /room_temperature)
+float room_temperature = 18;
+unsigned long room_temperature_ms = 0;     // millis() of last accepted reading
+bool room_temperature_received = false;    // false until the first reading after boot
+bool failsafe = false;                     // true while room temperature is stale; forces CH off
 float modulation_level = 0;
 unsigned long marked_min = 0;
 
@@ -107,74 +109,68 @@ float D = 0.0;
 
 float output = 0.0;
 
-float prev_error = 0.0;
 float integral = 0.0;
-unsigned long last_time = 0;
+float prev_room_temperature = 0.0;
+bool pid_initialized = false;  // false -> next PID step skips the derivative (no previous sample)
 
 const float minWaterTemp = 15.0;  // Minimum allowed boiler temp
 const float maxWaterTemp = 70.0;  // Maximum allowed boiler temp
 
-unsigned long ts = 0, new_ts = 0; //timestamp
-unsigned long ble_ts = 0, new_ble_ts = 0; //timestamp
+unsigned long ts = 0;      // last 1 s housekeeping tick
+unsigned long pid_ts = 0;  // last PID step
 
 RingBuffer<ChartItem, 300> chart_items;
 byte req_idx = 0;
 ChartItem* curr_item = NULL;
 
-// NTP server to request epoch time
-const char* ntpServer = "pool.ntp.org";
-// Variable to save current epoch time
-unsigned long epochTime; 
-// Function that gets current epoch time
-unsigned long getTime() {
-  time_t now;
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) {
-    //Serial.println("Failed to obtain time");
-    return(0);
-  }
-  time(&now);
-  return now;
-}
-
-void ICACHE_RAM_ATTR handleInterrupt() {
+void IRAM_ATTR handleInterrupt() {
     ot.handleInterrupt();
 }
 
-float getTemperature() {
-  if (DirectBluetoothEnabled == 1) {
-    miThermometer.resetData();
-  
-    // Get sensor data - run BLE scan for <scanTime>
-    unsigned found = miThermometer.getData(scanTime);
+bool isValidRoomTemperature(float t) {
+    return !isnan(t) && t >= minRoomTemp && t <= maxRoomTemp;
+}
 
-    if (miThermometer.data[0].valid) {
-      Serial.printf("%.2f°C\n", miThermometer.data[0].temperature/100.0);
-      Serial.println();
-      // Delete results from BLEScan buffer to release memory
-      miThermometer.clearScanResults();
-      return miThermometer.data[0].temperature / 100.0;
-    } else {
-      Serial.println("Mi sensor not found during this scan.");
-    }
-    Serial.println();
-  } else {
-    Serial.println("Using external API temperature source.");
-  }
-  return room_temperature;
+void setRoomTemperature(float t) {
+    room_temperature = t;
+    room_temperature_ms = millis();
+    room_temperature_received = true;
+}
+
+// Milliseconds since the last accepted room temperature reading, or ULONG_MAX if none since boot.
+unsigned long roomTemperatureAgeMs() {
+    return room_temperature_received ? millis() - room_temperature_ms : ULONG_MAX;
+}
+
+bool chActive() {
+    return CHEnabled && !failsafe;
+}
+
+void resetPid() {
+    P = 0.0;
+    I = 0.0;
+    D = 0.0;
+    integral = 0.0;
+    pid_initialized = false;
 }
 
 float computeBoilerWaterSetpoint(float setpoint, float roomTemp, float dt) {
 
     float error = setpoint - roomTemp;  // Temperature difference
-    // Anti-windup: Stop integrating if no heating is needed
+    // Anti-windup: drop accumulated error once the room reaches setpoint...
     if (error < 0) {
       integral = 0;
     } else {
       integral += error * dt;  // Accumulate error
     }
-    float derivative = (error - prev_error) / dt;
-    prev_error = error;
+    // ...and cap it so the I term alone can't exceed the usable water temperature span
+    if (Ki > 0) {
+      integral = constrain(integral, 0.0f, (maxWaterTemp - minWaterTemp) / Ki);
+    }
+    // Derivative on measurement (not error), so a setpoint change doesn't cause a spike
+    float derivative = pid_initialized ? -(roomTemp - prev_room_temperature) / dt : 0.0f;
+    prev_room_temperature = roomTemp;
+    pid_initialized = true;
 
     P = (Kp * error);
     I = (Ki * integral);
@@ -199,6 +195,37 @@ void updateBoilerState(float setpoint, float roomTemp) {
         // Turn the boiler back on only if temperature drops significantly
         CHEnabled = 1;
     }
+}
+
+// Parses request arg `name` as a float. Returns false if missing, empty, or not entirely numeric
+// (String::toFloat() silently returns 0 for garbage, which would e.g. set the room temp to 0 °C).
+bool parseFloatArg(const char* name, float& out) {
+    if (!server.hasArg(name)) return false;
+    String s = server.arg(name);
+    s.trim();
+    if (s.isEmpty()) return false;
+    char* end;
+    float v = strtof(s.c_str(), &end);
+    if (end == s.c_str() || *end != '\0' || isnan(v) || isinf(v)) return false;
+    out = v;
+    return true;
+}
+
+bool parseIntArg(const char* name, long& out) {
+    if (!server.hasArg(name)) return false;
+    String s = server.arg(name);
+    s.trim();
+    if (s.isEmpty()) return false;
+    char* end;
+    long v = strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end != '\0') return false;
+    out = v;
+    return true;
+}
+
+void sendBadRequest(const String& msg) {
+    Serial.println(">>> Bad request on " + server.uri() + ": " + msg);
+    server.send(400, "text/plain", msg);
 }
 
 void handleNotFound() {
@@ -232,14 +259,14 @@ String getInfo() {
     String page = FPSTR(HTTP_INFO);
     page.replace("{0}", bitRead(boiler_status, 0) ? "checked=\"checked\"" : "");
     page.replace("{s}", CHEnabled ? "checked=\"checked\"" : "");
-    page.replace("{d}", DirectBluetoothEnabled ? "checked=\"checked\"" : "");
     page.replace("{c}", CoolingEnabled ? "checked=\"checked\"" : "");
+    page.replace("{f}", failsafe ? "checked=\"checked\"" : "");
     page.replace("{6}", bitRead(boiler_status, 6) ? "checked=\"checked\"" : "");
 
     page.replace("{t}", String(ch_temperature));
     page.replace("{m}", String(modulation_level));
     page.replace("{r}", String(room_temperature));
-    page.replace("{rp}", String(room_temperature <= 25 ? room_temperature * 4 : 25));
+    page.replace("{rp}", String(constrain(room_temperature * 4, 0.0f, 100.0f)));  // bar width %, 25 °C = full
     page.replace("{rsp}", String(room_setpoint));
     page.replace("{u}", uptime);
     return page;
@@ -247,10 +274,13 @@ String getInfo() {
 
 void handleInfo() {
     Serial.println(">>> Info request");
-    String tStr = server.arg("value");
-    if (!tStr.isEmpty())
+    if (server.hasArg("value"))
     {
-        float t = tStr.toFloat();
+        float t;
+        if (!parseFloatArg("value", t)) {
+            sendBadRequest("value must be a number");
+            return;
+        }
         Serial.println(">>> Room Setpoint request: " + String(t));
         updateRoomSetpointRequest(t);
     }
@@ -290,12 +320,16 @@ void handleMessage() {
 
 void updateStatus(byte status) {
     CHEnabled = (status & MASTER_STATUS_CH_ENABLED) ? 1 : 0;
-    DirectBluetoothEnabled = (status & DIRECT_BLUETOOTH_ENABLED) ? 1 : 0;
     CoolingEnabled = (status & MASTER_STATUS_COOLING_ENABLED) ? 1 : 0;
 }
 
 void handleStatus() {
-    byte status = server.arg("value").toInt();
+    long value;
+    if (!parseIntArg("value", value) || value < 0 || value > 255) {
+        sendBadRequest("value must be an integer bitmask 0-255");
+        return;
+    }
+    byte status = (byte)value;
     Serial.println(">>> Status request: " + String(status, BIN));
     updateStatus(status);
     server.send(200, "text/html", String("ok"));
@@ -307,14 +341,19 @@ void handleHysteresis() {
 }
 
 void handleMetrics() {
+    unsigned long age = roomTemperatureAgeMs();
     String response = "";
-    response += "boiler_setpoint " + String(ch_setpoint) + "\n";
+    // Report 0 while CH is inactive: the TSet still sent to the boiler is irrelevant then
+    response += "boiler_setpoint " + String(chActive() ? ch_setpoint : 0.0f) + "\n";
     response += "boiler_temperature " + String(ch_temperature) + "\n";
     response += "modulation_level " + String(modulation_level) + "\n";
     response += "room_setpoint " + String(room_setpoint) + "\n";
     response += "room_temperature " + String(room_temperature) + "\n";
+    response += "room_temperature_age_seconds " + String(age == ULONG_MAX ? -1L : (long)(age / 1000)) + "\n";
     response += "boiler_status " + String(boiler_status) + "\n";
     response += "ch_enabled " + String(CHEnabled) + "\n";
+    response += "ch_active " + String(chActive() ? 1 : 0) + "\n";
+    response += "failsafe " + String(failsafe ? 1 : 0) + "\n";
     response += "pid_p " + String(P) + "\n";
     response += "pid_i " + String(I) + "\n";
     response += "pid_d " + String(D) + "\n";
@@ -324,10 +363,7 @@ void handleMetrics() {
 }
 
 void resetErrors() {
-  P = 0.0;
-  I = 0.0;
-  integral = 0.0;
-  D = 0.0;
+  resetPid();
   server.send(200, "text/html", String("ok"));
 }
 
@@ -338,7 +374,11 @@ void updateCHTempRequest(float t) {
 }
 
 void handleCHTemp() {
-    byte t = server.arg("value").toInt();
+    float t;
+    if (!parseFloatArg("value", t)) {
+        sendBadRequest("value must be a number");
+        return;
+    }
     Serial.println(">>> CH Temp request: " + String(t));
     updateCHTempRequest(t);
     server.send(200, "text/html", String("ok"));
@@ -388,26 +428,30 @@ void updateRoomSetpointRequest(float t) {
     room_setpoint = t;
 }
 
-void updateRoomTemperature(float t) {
-    room_temperature = t;
-}
-
 void handleRoomSetpoint() {
-    float t = server.arg("value").toFloat();
+    float t;
+    if (!parseFloatArg("value", t)) {
+        sendBadRequest("value must be a number");
+        return;
+    }
     Serial.println(">>> Room Setpoint request: " + String(t));
     updateRoomSetpointRequest(t);
     server.send(200, "text/html", String("ok"));
 }
 
 void handleRoomTemperature() {
-  if (DirectBluetoothEnabled == 1) {
-    Serial.println("WARNING: Please disable direct Bluetooth sensing before using this feature!");
-  } else {
-    float t = server.arg("value").toFloat();
+    float t;
+    if (!parseFloatArg("value", t)) {
+        sendBadRequest("value must be a number");
+        return;
+    }
+    if (!isValidRoomTemperature(t)) {
+        sendBadRequest("value out of range (" + String(minRoomTemp) + " to " + String(maxRoomTemp) + ")");
+        return;
+    }
     Serial.println(">>> Room temperature updated: " + String(t));
-    updateRoomTemperature(t);
+    setRoomTemperature(t);
     server.send(200, "text/html", String("ok"));
-  }
 }
 
 uint16_t getTChartValue(uint8_t t)
@@ -505,7 +549,7 @@ String getChart() {
     addRoomTemperature(out, buf);
     addRoomSetpoint(out, buf);
     out += "</g>";
-    out += F("<text x=\"0\" y=\"296\" fill=\"#59922b\">Room Thermperature</text>");
+    out += F("<text x=\"0\" y=\"296\" fill=\"#59922b\">Room Temperature</text>");
 
 
     out += "</g>";
@@ -546,7 +590,6 @@ void setup(void) {
         delay(500);
         Serial.print(".");
     }
-    configTime(0, 0, ntpServer);
 
     Serial.println("");
     Serial.print("Connected to ");
@@ -581,9 +624,10 @@ void setup(void) {
     ot.begin(handleInterrupt, processResponse);
     marked_min = millis() / 60000;
 
-    miThermometer.begin();
-    room_temperature = getTemperature();
+    // Starts in failsafe (CH off) until the first room temperature is POSTed to /room_temperature
+    updateFailsafe();
     ts = millis();
+    pid_ts = ts;
 }
 
 
@@ -627,10 +671,10 @@ void processResponse(unsigned long response, OpenThermResponseStatus status) {
 
 void clearItem(ChartItem* item)
 {
-    curr_item->status = 0;
-    curr_item->ch_temperature = 0;
-    curr_item->room_temperature = 0;
-    curr_item->modulation = 0;
+    item->status = 0;
+    item->ch_temperature = 0;
+    item->room_temperature = 0;
+    item->modulation = 0;
 }
 
 unsigned int buildRequest(byte req_idx)
@@ -641,7 +685,7 @@ unsigned int buildRequest(byte req_idx)
     {
     case OpenThermMessageID::Status:
         status = 0;
-        if (CHEnabled) status |= MASTER_STATUS_CH_ENABLED;
+        if (chActive()) status |= MASTER_STATUS_CH_ENABLED;
         status <<= 8;
         return ot.buildRequest(OpenThermMessageType::READ, OpenThermMessageID::Status, status);
     case OpenThermMessageID::TSet:
@@ -690,21 +734,35 @@ void handleOpenTherm() {
     ot.process();
 }
 
+// Enters failsafe when no room temperature has arrived for roomTempStaleMs (or none since boot).
+// While in failsafe the CH-enable bit is not sent to the boiler and the PID is held in reset.
+void updateFailsafe() {
+    bool stale = roomTemperatureAgeMs() > roomTempStaleMs;
+    if (stale == failsafe) return;
+    failsafe = stale;
+    if (failsafe) {
+        Serial.println("FAILSAFE: room temperature is stale, central heating forced off");
+        resetPid();
+    } else {
+        Serial.println("Failsafe cleared: fresh room temperature received");
+        pid_ts = millis() - pidIntervalMs;  // run the PID on the next tick
+    }
+}
+
 void loop(void) {
-    epochTime = getTime();
     handleOpenTherm();
     server.handleClient();
 
-    new_ts = millis();
-    new_ble_ts = new_ts;
-    if (new_ble_ts - ble_ts > ble_poll_frequency * 1000) {
-        room_temperature = getTemperature();
-        ble_ts = new_ble_ts;
-      }
-    if (new_ts - ts > 1000) {
-        float dt = (new_ts - ts) / 1000.0;
-        ts = new_ts;
+    unsigned long now = millis();
+    if (now - ts >= 1000) {
+        ts = now;
+        updateFailsafe();
+        if (!failsafe && hysteresis) updateBoilerState(room_setpoint, room_temperature);
+    }
+    if (!failsafe && now - pid_ts >= pidIntervalMs) {
+        // Cap dt so a long gap (e.g. leaving failsafe) can't dump a huge step into the integral
+        float dt = min(now - pid_ts, pidIntervalMs) / 1000.0;
+        pid_ts = now;
         ch_setpoint = computeBoilerWaterSetpoint(room_setpoint, room_temperature, dt);
-        if (hysteresis) updateBoilerState(room_setpoint, room_temperature);
     }
 }
